@@ -624,8 +624,8 @@ program
   .command("init")
   .argument("[dir]", "model repo to set up", ".")
   .description(
-    "set up an empty model repo: .mcp.json so `cd <repo> && claude` opens in " +
-      "author mode, plus malloy-config.json and datasets/. Ask claude to add datasets.",
+    "set up an empty model repo: .mcp.json (Claude) and .agents/plugins/malloyyo/ " +
+      "(Antigravity) for author mode, plus malloy-config.json and datasets/.",
   )
   .action(initCmd);
 

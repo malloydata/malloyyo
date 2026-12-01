@@ -101,7 +101,11 @@ test("refuses to touch a file whose shape it doesn't recognize", () => {
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { installDevcontainer } from "../src/init.js";
+import {
+  installAntigravityPlugin,
+  installDevcontainer,
+  withAntigravityMcpConfig,
+} from "../src/init.js";
 
 /** Strip `//` line comments the way a JSONC parser would, for assertions. */
 const parseJsonc = (text: string) => JSON.parse(text.replace(/^\s*\/\/.*$/gm, ""));
@@ -145,5 +149,103 @@ test("is idempotent — a second init leaves the first file alone", () => {
     fs.readFileSync(path.join(root, ".devcontainer", "devcontainer.json"), "utf8"),
     first,
   );
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+// Antigravity discovers workspace-local MCP servers and skills via plugins
+// under `.agents/plugins/<name>/` (plugin.json, mcp_config.json, skills/).
+
+test("withAntigravityMcpConfig creates mcpServers.malloyyo_author when absent", () => {
+  const merged = withAntigravityMcpConfig(undefined);
+  assert.ok(!("error" in merged));
+  if ("error" in merged) return;
+  assert.equal(merged.added, true);
+  assert.deepEqual(merged.config, {
+    mcpServers: {
+      malloyyo_author: { command: "malloyyo", args: ["mcp", "--develop"] },
+    },
+  });
+});
+
+test("withAntigravityMcpConfig merges into existing config without dropping other servers", () => {
+  const before = {
+    mcpServers: {
+      "Credible-Modeling": { url: "http://127.0.0.1:63963/mcp" },
+    },
+  };
+  const merged = withAntigravityMcpConfig(structuredClone(before));
+  assert.ok(!("error" in merged));
+  if ("error" in merged) return;
+  assert.equal(merged.added, true);
+  assert.deepEqual(merged.config, {
+    mcpServers: {
+      "Credible-Modeling": { url: "http://127.0.0.1:63963/mcp" },
+      malloyyo_author: { command: "malloyyo", args: ["mcp", "--develop"] },
+    },
+  });
+});
+
+test("withAntigravityMcpConfig is idempotent and preserves custom malloyyo_author config", () => {
+  const custom = {
+    mcpServers: {
+      malloyyo_author: { command: "npx", args: ["malloyyo", "mcp", "--develop"] },
+    },
+  };
+  const merged = withAntigravityMcpConfig(structuredClone(custom));
+  assert.ok(!("error" in merged));
+  if ("error" in merged) return;
+  assert.equal(merged.added, false);
+  assert.deepEqual(merged.config, custom);
+});
+
+test("withAntigravityMcpConfig refuses unrecognized shapes", () => {
+  for (const bad of [["an", "array"], "a string", 42, { mcpServers: "nope" }]) {
+    const merged = withAntigravityMcpConfig(bad);
+    assert.ok("error" in merged, `should have refused: ${JSON.stringify(bad)}`);
+  }
+});
+
+test("installAntigravityPlugin writes plugin.json, mcp_config.json, and bundled skills", () => {
+  const root = tmpRepo();
+  const res = installAntigravityPlugin(root);
+  assert.equal(res.pluginWrote, true);
+  assert.equal(res.mcpAdded, true);
+  assert.equal(res.mcpNote, undefined);
+  assert.ok(res.skills.wrote.length >= 1);
+
+  const pluginDir = path.join(root, ".agents", "plugins", "malloyyo");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8")), {
+    name: "malloyyo",
+  });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(pluginDir, "mcp_config.json"), "utf8")), {
+    mcpServers: {
+      malloyyo_author: { command: "malloyyo", args: ["mcp", "--develop"] },
+    },
+  });
+  for (const skill of res.skills.wrote) {
+    assert.ok(fs.existsSync(path.join(pluginDir, "skills", skill, "SKILL.md")));
+  }
+
+  // Idempotent on second run
+  const second = installAntigravityPlugin(root);
+  assert.equal(second.pluginWrote, false);
+  assert.equal(second.mcpAdded, false);
+  assert.deepEqual(second.skills.wrote, []);
+  assert.deepEqual(second.skills.skipped.sort(), res.skills.wrote.sort());
+
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("installAntigravityPlugin preserves existing servers and refuses malformed JSON", () => {
+  const root = tmpRepo();
+  const pluginDir = path.join(root, ".agents", "plugins", "malloyyo");
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(path.join(pluginDir, "mcp_config.json"), "{ not valid json");
+
+  const res = installAntigravityPlugin(root);
+  assert.equal(res.mcpAdded, false);
+  assert.match(res.mcpNote ?? "", /not valid|isn't valid JSON/i);
+  assert.equal(fs.readFileSync(path.join(pluginDir, "mcp_config.json"), "utf8"), "{ not valid json");
+
   fs.rmSync(root, { recursive: true, force: true });
 });

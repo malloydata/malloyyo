@@ -1,15 +1,17 @@
-// `malloyyo init` — make a model repo "just work" when you fire off Claude:
+// `malloyyo init` — make a model repo "just work" when you fire off Claude or Antigravity:
 //   1. Write .mcp.json so `cd <repo> && claude` connects the AUTHOR server
 //      (malloyyo mcp --develop) — named `malloyyo_author`, so the mode shows in
 //      every tool prefix (mcp__malloyyo_author__…) and can't be confused with
 //      the core malloy-cli.
-//   2. Scaffold index.malloy (the entry model the dashboard/publish tooling
-//      requires) if it's missing, re-exporting the repo's models — so the
-//      "No index.malloy" landmine doesn't hit every authoring session.
-//   3. Pre-approve the author server's tools in .claude/settings.json, so the
+//   2. Write an Antigravity workspace plugin under .agents/plugins/malloyyo/
+//      (plugin.json, mcp_config.json, and skills/) so Antigravity auto-discovers
+//      the same local `malloyyo_author` MCP server and skill stubs.
+//   3. Scaffold malloy-config.json and datasets/ (leaving any legacy root
+//      index.malloy untouched).
+//   4. Pre-approve the author server's tools in .claude/settings.json, so the
 //      first compile/query doesn't stop for a permission prompt. Merged, never
 //      clobbered — the file is hand-edited.
-//   4. Write .devcontainer/devcontainer.json, so the repo can be opened as a
+//   5. Write .devcontainer/devcontainer.json, so the repo can be opened as a
 //      GitHub Codespace on the prebuilt image that already has all of the
 //      above installed — the CLI, Claude, the Malloy extension, gcloud.
 //
@@ -182,9 +184,94 @@ function templatePath(...parts: string[]): string | undefined {
   ].find((p) => fs.existsSync(p));
 }
 
-/** Copy the bundled Claude skill templates into the project's .claude/skills/.
-    Existing skill directories are left untouched so a re-init never clobbers
-    local edits.
+const ANTIGRAVITY_PLUGIN_MANIFEST = {
+  name: "malloyyo",
+};
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Merge the author MCP server entry into a parsed Antigravity `mcp_config.json`.
+ *
+ * Pure and conservative (mirroring `withAuthorPermissions`): unrelated keys and
+ * existing servers are preserved, an existing `malloyyo_author` entry is left
+ * untouched, and unexpected shapes are reported rather than clobbered.
+ */
+export function withAntigravityMcpConfig(
+  input: unknown,
+): { config: Record<string, unknown>; added: boolean } | { error: string } {
+  if (input !== undefined && !isPlainObject(input)) {
+    return { error: ".agents/plugins/malloyyo/mcp_config.json isn't a JSON object" };
+  }
+  const config: Record<string, unknown> = input ? { ...input } : {};
+
+  const rawServers = config.mcpServers ?? {};
+  if (!isPlainObject(rawServers)) {
+    return { error: `"mcpServers" isn't an object` };
+  }
+  if (AUTHOR_SERVER in rawServers) {
+    return { config, added: false };
+  }
+
+  config.mcpServers = {
+    ...rawServers,
+    [AUTHOR_SERVER]: AUTHOR_MCP.mcpServers[AUTHOR_SERVER],
+  };
+  return { config, added: true };
+}
+
+/**
+ * Register the local `malloyyo_author` MCP server and skill stubs as an
+ * Antigravity workspace plugin under `.agents/plugins/malloyyo/`.
+ *
+ * Antigravity auto-discovers plugins from `.agents/plugins/<name>/` (requiring
+ * `plugin.json` plus optional `mcp_config.json` and `skills/`). Exported for
+ * tests.
+ */
+export function installAntigravityPlugin(root: string): {
+  pluginWrote: boolean;
+  mcpAdded: boolean;
+  mcpNote?: string;
+  skills: { wrote: string[]; skipped: string[]; note?: string };
+} {
+  const pluginDir = path.join(root, ".agents", "plugins", "malloyyo");
+  fs.mkdirSync(pluginDir, { recursive: true });
+
+  const manifestPath = path.join(pluginDir, "plugin.json");
+  let pluginWrote = false;
+  if (!fs.existsSync(manifestPath)) {
+    fs.writeFileSync(manifestPath, JSON.stringify(ANTIGRAVITY_PLUGIN_MANIFEST, null, 2) + "\n");
+    pluginWrote = true;
+  }
+
+  const mcpPath = path.join(pluginDir, "mcp_config.json");
+  let mcpAdded = false;
+  let mcpNote: string | undefined;
+  let existing: unknown;
+  if (fs.existsSync(mcpPath)) {
+    try {
+      existing = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
+    } catch {
+      mcpNote = ".agents/plugins/malloyyo/mcp_config.json isn't valid JSON — left as-is";
+    }
+  }
+  if (!mcpNote) {
+    const merged = withAntigravityMcpConfig(existing);
+    if ("error" in merged) {
+      mcpNote = `${merged.error} — left as-is`;
+    } else if (merged.added) {
+      fs.writeFileSync(mcpPath, JSON.stringify(merged.config, null, 2) + "\n");
+      mcpAdded = true;
+    }
+  }
+
+  const skills = installSkillsInto(path.join(pluginDir, "skills"));
+  return { pluginWrote, mcpAdded, mcpNote, skills };
+}
+
+/** Copy the bundled skill templates into `destSkills`, leaving existing skill
+    directories untouched so a re-init never clobbers local edits.
 
     Those two facts used to be in tension: a skill was a few hundred lines of
     procedure, copied per repo and then frozen — never updated by a later CLI,
@@ -194,11 +281,14 @@ function templatePath(...parts: string[]): string | undefined {
     holding the procedure — `site/data-site`, `site/auto-update`. The content
     ships in the engine and updates with the installed CLI, so the copy has
     nothing in it that can go stale, and never clobbering it stays safe. */
-function installSkills(root: string): { wrote: string[]; skipped: string[]; note?: string } {
+function installSkillsInto(destSkills: string): {
+  wrote: string[];
+  skipped: string[];
+  note?: string;
+} {
   const srcSkills = templatePath("skills");
   if (!srcSkills) return { wrote: [], skipped: [], note: "no skill templates found — skipped" };
 
-  const destSkills = path.join(root, ".claude", "skills");
   fs.mkdirSync(destSkills, { recursive: true });
   const wrote: string[] = [];
   const skipped: string[] = [];
@@ -214,6 +304,10 @@ function installSkills(root: string): { wrote: string[]; skipped: string[]; note
     wrote.push(name);
   }
   return { wrote, skipped };
+}
+
+function installSkills(root: string): { wrote: string[]; skipped: string[]; note?: string } {
+  return installSkillsInto(path.join(root, ".claude", "skills"));
 }
 
 /** Write .devcontainer/devcontainer.json — what makes this repo openable as a
@@ -285,6 +379,22 @@ export async function initCmd(dir: string): Promise<void> {
   } else {
     fs.writeFileSync(mcpPath, JSON.stringify(AUTHOR_MCP, null, 2) + "\n");
     console.log(`✓ wrote .mcp.json — \`cd ${dir} && claude\` now opens in AUTHOR mode`);
+  }
+
+  const agy = installAntigravityPlugin(root);
+  if (agy.mcpNote) {
+    console.log(`• ${agy.mcpNote}`);
+  } else if (agy.pluginWrote || agy.mcpAdded) {
+    console.log(
+      `✓ registered Antigravity plugin in .agents/plugins/malloyyo/ — Antigravity now picks up malloyyo_author`,
+    );
+  } else {
+    console.log(`• Antigravity plugin already configured in .agents/plugins/malloyyo/`);
+  }
+  if (agy.skills.wrote.length) {
+    console.log(
+      `✓ installed skill(s) into .agents/plugins/malloyyo/skills/: ${agy.skills.wrote.join(", ")}`,
+    );
   }
 
   const repo = scaffoldRepo(root);
